@@ -15,12 +15,16 @@ function SciMLBase.__solve(
         rng_func = SciMLBase.default_rng_func,
         kwargs...
     )
-    if trajectories == 1
+    # A single trajectory runs serially on the CPU, except in kernel mode, whose solvers
+    # (the stiff ones in particular) have no CPU counterpart; a one-thread launch is fine.
+    if trajectories == 1 && !(ensemblealg isa EnsembleGPUKernel)
         return SciMLBase.__solve(
             ensembleprob, alg, EnsembleSerial(); trajectories = 1,
             seed, rng, rng_func, kwargs...
         )
     end
+
+    ensemblealg isa EnsembleArrayAlgorithm && check_array_algorithm(ensembleprob.prob, alg)
 
     # Pre-generate per-trajectory seeds for reproducibility (matching SciMLBase v3 protocol)
     sim_seeds = (rng !== nothing || seed !== nothing) ?
@@ -272,7 +276,9 @@ function batch_solve(
         end
 
         _saveat = get(_unwrap_kernel_host(kernel_probs[1]).kwargs, :saveat, nothing)
-        saveat = _saveat === nothing ? get(kwargs, :saveat, nothing) : _saveat
+        saveat = _normalize_saveat(
+            _saveat === nothing ? get(kwargs, :saveat, nothing) : _saveat
+        )
         solts, kernel_solus = batch_solve_up_kernel(
             ensembleprob, kernel_probs, adapted_kernel_probs, alg, ensemblealg, I,
             adaptive; saveat, kwargs...
@@ -304,88 +310,142 @@ function batch_solve(
                 for i in eachindex(kernel_probs)
         ]
     else
-        if ensembleprob.safetycopy
-            probs = map(I) do i
-                ctx = _make_ensemble_context(i, sim_seeds, rng_func, master_rng)
-                ensembleprob.prob_func(deepcopy(ensembleprob.prob), ctx)
-            end
+        probs, initialized = _prepare_trajectories(
+            ensembleprob, ensemblealg, I, sim_seeds, rng_func, master_rng; kwargs...
+        )
+        # The host initialized the trajectories (or consumed the user's `initializealg`). The
+        # batched problem has no initialization data, and initializing it would run on the
+        # whole batch.
+        batch_kwargs = if _host_initialized(probs, get(kwargs, :initializealg, nothing))
+            (; kwargs..., initializealg = SciMLBase.NoInit())
         else
-            probs = map(I) do i
-                ctx = _make_ensemble_context(i, sim_seeds, rng_func, master_rng)
-                ensembleprob.prob_func(ensembleprob.prob, ctx)
-            end
+            kwargs
         end
-        u0 = _hcat_batch([Array(probs[i].u0) for i in 1:length(I)])
-
-        if !all(
-                Base.Fix2(
-                    (prob1, prob2) -> isequal(prob1.tspan, prob2.tspan),
-                    probs[1]
-                ),
-                probs
+        if all(initialized)
+            return _batch_solve_array(
+                ensembleprob, alg, ensemblealg, I, probs, adaptive;
+                sim_seeds, rng_func, master_rng, batch_kwargs...
             )
+        end
+        # Failed trajectories are left out of the batch, so they cannot hold up its steps.
+        failed = function (k)
+            return ensembleprob.output_func(
+                _initial_failure_solution(probs[k], alg),
+                _make_ensemble_context(I[k], sim_seeds, rng_func, master_rng)
+            )[1]
+        end
+        ok = findall(initialized)
+        isempty(ok) && return [failed(k) for k in eachindex(I)]
+        solved = _batch_solve_array(
+            ensembleprob, alg, ensemblealg, I[ok], probs[ok], adaptive;
+            sim_seeds, rng_func, master_rng, batch_kwargs...
+        )
+        sols = Vector{Any}(undef, length(I))
+        sols[ok] = solved
+        for k in findall(!, initialized)
+            sols[k] = failed(k)
+        end
+        identity.(sols)
+    end
+end
 
-            # Requires prob.p to be isbits otherwise it wouldn't work with ParamWrapper
-            @assert all(prob -> isbits(prob.p), probs)
+# Stack the trajectories of a batch, solve them as one problem and split the solution.
+function _batch_solve_array(
+        ensembleprob, alg, ensemblealg, I, probs, adaptive;
+        sim_seeds, rng_func, master_rng, kwargs...
+    )
+    u0 = _hcat_batch([Array(probs[i].u0) for i in 1:length(I)])
 
-            # Remaking the problem to normalize time span values..."
-            p = _hcat_batch([ParamWrapper(probs[i].p, probs[i].tspan) for i in 1:length(I)])
+    if _per_trajectory_dt(ensemblealg)
+        return _batch_solve_lanes(
+            ensembleprob, alg, ensemblealg, I, probs, u0;
+            sim_seeds, rng_func, master_rng, adaptive, kwargs...
+        )
+    end
 
-            # Change the tspan of first problem to (0,1)
-            orig_prob = probs[1]
-            probs[1] = remake(
-                probs[1];
-                tspan = (zero(probs[1].tspan[1]), one(probs[1].tspan[2]))
+    return if !all(
+            Base.Fix2(
+                (prob1, prob2) -> isequal(prob1.tspan, prob2.tspan),
+                probs[1]
+            ),
+            probs
+        )
+
+        # Conditions and affects would see the normalized time and a `ParamWrapper` in
+        # place of the trajectory's parameters.
+        if has_ensemble_callbacks(probs[1]; kwargs...)
+            throw(
+                ArgumentError(
+                    "Callbacks are not supported by EnsembleGPUArray when trajectories have different time spans. Give all trajectories the same `tspan`."
+                )
             )
+        end
 
-            sol,
-                solus = batch_solve_up(
-                ensembleprob, probs, alg, ensemblealg, I,
-                u0, p; adaptive, kwargs...
+        # Each trajectory's parameters travel inside a `ParamWrapper`, which must be isbits
+        if !all(prob -> isbits(prob.p), probs)
+            throw(
+                ArgumentError(
+                    "EnsembleGPUArray solves trajectories with different time spans only when every problem's parameters are isbits; got a `$(nameof(typeof(probs[findfirst(prob -> !isbits(prob.p), probs)].p)))`. Give every trajectory the same `tspan`, or use isbits parameters such as a tuple or an `SVector`."
+                )
             )
+        end
 
-            probs[1] = orig_prob
+        # Remaking the problem to normalize time span values..."
+        p = _hcat_batch([ParamWrapper(probs[i].p, probs[i].tspan) for i in 1:length(I)])
 
-            [
-                ensembleprob.output_func(
+        # Change the tspan of first problem to (0,1)
+        orig_prob = probs[1]
+        probs[1] = remake(
+            probs[1];
+            tspan = (zero(probs[1].tspan[1]), one(probs[1].tspan[2]))
+        )
+
+        sol, solus, retcodes = batch_solve_up(
+            ensembleprob, probs, alg, ensemblealg, I,
+            u0, p; adaptive, kwargs...
+        )
+
+        probs[1] = orig_prob
+
+        [
+            ensembleprob.output_func(
                     SciMLBase.build_solution(
                         probs[i], alg,
                         map(
                             t -> probs[i].tspan[1] +
-                                (
+                            (
                                 probs[i].tspan[2] -
-                                    probs[i].tspan[1]
+                                probs[i].tspan[1]
                             ) *
-                                t,
+                            t,
                             sol.t
                         ), solus[i],
                         stats = sol.stats,
-                        retcode = sol.retcode
+                        retcode = retcodes[i]
                     ),
                     _make_ensemble_context(I[i], sim_seeds, rng_func, master_rng)
                 )[1]
-                    for i in 1:length(probs)
-            ]
-        else
-            p = pack_ordinary_parameters(probs)
-            sol,
-                solus = batch_solve_up(
-                ensembleprob, probs, alg, ensemblealg, I, u0, p;
-                adaptive, kwargs...
-            )
-            [
-                ensembleprob.output_func(
+                for i in 1:length(probs)
+        ]
+    else
+        p = pack_parameters(probs, float(eltype(u0)))
+        sol, solus, retcodes = batch_solve_up(
+            ensembleprob, probs, alg, ensemblealg, I, u0, p;
+            adaptive, kwargs...
+        )
+        ps = final_parameters(sol.prob.p, probs)
+        [
+            ensembleprob.output_func(
                     SciMLBase.build_solution(
-                        probs[i], alg, sol.t,
+                        with_parameters(probs[i], ps[i]), alg, sol.t,
                         solus[i],
                         stats = sol.stats,
-                        retcode = sol.retcode
+                        retcode = retcodes[i]
                     ),
                     _make_ensemble_context(I[i], sim_seeds, rng_func, master_rng)
                 )[1]
-                    for i in 1:length(probs)
-            ]
-        end
+                for i in 1:length(probs)
+        ]
     end
 end
 
@@ -436,42 +496,38 @@ function batch_solve_up(ensembleprob, probs, alg, ensemblealg, I, u0, p; kwargs.
 
     len = length(probs[1].u0)
 
-    if SciMLBase.has_jac(probs[1].f)
-        if ensemblealg isa EnsembleGPUArray
-            backend = ensemblealg.backend
-            jac_prototype = allocate(backend, Float32, (len, len, length(I)))
-            fill!(jac_prototype, 0.0)
-        else
-            jac_prototype = zeros(Float32, len, len, length(I))
-        end
-
+    jac_prototype = batched_jac_prototype(probs[1], alg, ensemblealg, u0, length(I))
+    if jac_prototype !== nothing
         if probs[1].f.colorvec !== nothing
             colorvec = repeat(probs[1].f.colorvec, length(I))
         else
             colorvec = repeat(1:length(probs[1].u0), length(I))
         end
     else
-        jac_prototype = nothing
         colorvec = nothing
     end
 
     _callback = generate_callback(probs[1], length(I), ensemblealg; kwargs...)
-    prob = generate_problem(probs[1], u0, p, jac_prototype, colorvec)
+    ipiv = lu_pivots(jac_prototype)
+    prob = generate_problem(probs[1], u0, p, jac_prototype, colorvec, ipiv; alg)
 
     if hasproperty(alg, :linsolve)
-        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1))
+        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1, ipiv))
     else
         _alg = alg
     end
 
+    norm, kwargs = batched_norm(len, u0, kwargs)
     sol = solve(
-        prob, _alg; kwargs..., callback = _callback, merge_callbacks = false,
-        internalnorm = diffeqgpunorm
+        prob, _alg; internalnorm = norm,
+        batched_initializealg(prob, kwargs)..., kwargs...,
+        callback = _callback, merge_callbacks = false
     )
 
     us = Array.(sol.u)
     solus = [[@view(us[i][:, j]) for i in 1:length(us)] for j in 1:length(probs)]
-    return (sol, solus)
+    # A `internalnorm` keyword replaces `norm`, which then finds no culprit.
+    return (sol, solus, trajectory_retcodes(sol, norm, length(probs)))
 end
 
 function seed_duals(
@@ -540,13 +596,22 @@ function ChainRulesCore.rrule(
 
     len = length(probs[1].u0)
 
+    # The batched AD Jacobian would nest its dual numbers inside the parameter duals.
+    if !SciMLBase.has_jac(probs[1].f) && needs_batched_jacobian(probs[1], alg)
+        throw(
+            ArgumentError(
+                "Differentiating an `EnsembleGPUArray` solve with the stiff method `$(nameof(typeof(alg)))` needs the Jacobian of the right-hand side: pass it as `ODEFunction(f; jac)`."
+            )
+        )
+    end
+
     if SciMLBase.has_jac(probs[1].f)
         if ensemblealg isa EnsembleGPUArray
             backend = ensemblealg.backend
-            jac_prototype = allocate(backend, Float32, (len, len, length(I)))
-            fill!(jac_prototype, 0.0)
+            jac_prototype = allocate(backend, eltype(u0), (len, len, length(I)))
+            fill!(jac_prototype, false)
         else
-            jac_prototype = zeros(Float32, len, len, length(I))
+            jac_prototype = zeros(eltype(u0), len, len, length(I))
         end
         if probs[1].f.colorvec !== nothing
             colorvec = repeat(probs[1].f.colorvec, length(I))
@@ -558,18 +623,21 @@ function ChainRulesCore.rrule(
         colorvec = nothing
     end
 
-    _callback = generate_callback(probs[1], length(I), ensemblealg)
-    prob = generate_problem(probs[1], u0, pdual, jac_prototype, colorvec)
+    _callback = generate_callback(probs[1], length(I), ensemblealg; kwargs...)
+    ipiv = lu_pivots(jac_prototype)
+    prob = generate_problem(probs[1], u0, pdual, jac_prototype, colorvec, ipiv)
 
     if hasproperty(alg, :linsolve)
-        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1))
+        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1, ipiv))
     else
         _alg = alg
     end
 
+    norm, kwargs = batched_norm(len, u0, kwargs)
     sol = solve(
-        prob, _alg; kwargs..., callback = _callback, merge_callbacks = false,
-        internalnorm = diffeqgpunorm
+        prob, _alg; internalnorm = norm,
+        batched_initializealg(prob, kwargs)..., kwargs...,
+        callback = _callback, merge_callbacks = false
     )
 
     us = Array.(sol.u)
@@ -594,7 +662,7 @@ function ChainRulesCore.rrule(
         end
         return (ntuple(_ -> NoTangent(), 7)..., _batch_param_cotangent(p, adj))
     end
-    return (sol, solus), batch_solve_up_adjoint
+    return (sol, solus, fill(sol.retcode, length(probs))), batch_solve_up_adjoint
 end
 
 function solve_batch(

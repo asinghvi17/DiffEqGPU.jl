@@ -43,6 +43,9 @@ end
 @time @safetestset "GPU Kernelized Stiff ODE Mass Matrix" begin
     include("gpu_kernel_de/stiff_ode/gpu_ode_mass_matrix.jl")
 end
+@time @safetestset "GPU Kernelized Diagonal Mass Matrix" begin
+    include("gpu_kernel_de/stiff_ode/gpu_ode_diagonal_mass_matrix.jl")
+end
 @time @safetestset "GPU Kernelized DAE Mass Matrix" begin
     include("gpu_kernel_de/stiff_ode/gpu_ode_modelingtoolkit_dae.jl")
 end
@@ -87,6 +90,24 @@ if GROUP in SUPPORTS_LUFACT
     @time @safetestset "EnsembleGPUArray OOP" begin
         include("ensemblegpuarray_oop.jl")
     end
+    @time @safetestset "EnsembleGPUArray pivoted LU" begin
+        include("ensemblegpuarray_pivoting.jl")
+    end
+    @time @safetestset "EnsembleGPUArray mass matrices" begin
+        include("ensemblegpuarray_mass_matrix.jl")
+    end
+    @time @safetestset "EnsembleGPUArray MTKParameters" begin
+        include("ensemblegpuarray_mtkparameters.jl")
+    end
+    @time @safetestset "EnsembleGPUArray AD Jacobian" begin
+        include("ensemblegpuarray_ad_jacobian.jl")
+    end
+    @time @safetestset "EnsembleGPUArray DAE initialization" begin
+        include("ensemblegpuarray_dae_initialization.jl")
+    end
+    @time @safetestset "EnsembleGPUArray per-trajectory steps" begin
+        include("ensemblegpuarray_per_trajectory_dt.jl")
+    end
 end
 
 # EnsembleGPUArray kernels has Int64 arguments, causing them to fail with Metal and oneAPI
@@ -99,6 +120,24 @@ if GROUP in SUPPORTS_DOUBLE_PRECISION
     end
     @time @safetestset "EnsembleGPUArray scalar batch parameters" begin
         include("ensemblegpuarray_scalar_batch.jl")
+    end
+    @time @safetestset "EnsembleGPUArray per-trajectory error norm" begin
+        include("ensemblegpuarray_trajectory_norm.jl")
+    end
+    @time @safetestset "EnsembleGPUArray failure return codes" begin
+        include("ensemblegpuarray_failure_retcodes.jl")
+    end
+    @time @safetestset "EnsembleGPUArray callbacks" begin
+        include("ensemblegpuarray_callbacks.jl")
+    end
+    @time @safetestset "EnsembleGPUArray initialization" begin
+        include("ensemblegpuarray_initialization.jl")
+    end
+    @time @safetestset "EnsembleGPUArray PeriodicCallback" begin
+        include("ensemblegpuarray_periodic_callback.jl")
+    end
+    @time @safetestset "EnsembleGPUArray ModelingToolkit events" begin
+        include("ensemblegpuarray_mtk_events.jl")
     end
     @time @safetestset "Reduction" begin
         include("reduction.jl")
@@ -127,8 +166,44 @@ if GROUP == "CPU"
     @time @safetestset "EnsembleGPUArray host concatenation" begin
         include("ensemblegpuarray_hcat.jl")
     end
+    @time @safetestset "EnsembleGPUArray mass matrices" begin
+        include("ensemblegpuarray_mass_matrix.jl")
+    end
+    @time @safetestset "EnsembleGPUArray AD Jacobian" begin
+        include("ensemblegpuarray_ad_jacobian.jl")
+    end
+    @time @safetestset "EnsembleGPUArray DAE initialization" begin
+        include("ensemblegpuarray_dae_initialization.jl")
+    end
+    @time @safetestset "EnsembleGPUArray per-trajectory steps" begin
+        include("ensemblegpuarray_per_trajectory_dt.jl")
+    end
     @time @safetestset "EnsembleGPUArray scalar batch parameters" begin
         include("ensemblegpuarray_scalar_batch.jl")
+    end
+    @time @safetestset "EnsembleGPUArray per-trajectory error norm" begin
+        include("ensemblegpuarray_trajectory_norm.jl")
+    end
+    @time @safetestset "EnsembleGPUArray failure return codes" begin
+        include("ensemblegpuarray_failure_retcodes.jl")
+    end
+    @time @safetestset "EnsembleGPUArray pivoted LU" begin
+        include("ensemblegpuarray_pivoting.jl")
+    end
+    @time @safetestset "EnsembleGPUArray callbacks" begin
+        include("ensemblegpuarray_callbacks.jl")
+    end
+    @time @safetestset "EnsembleGPUArray initialization" begin
+        include("ensemblegpuarray_initialization.jl")
+    end
+    @time @safetestset "EnsembleGPUArray MTKParameters" begin
+        include("ensemblegpuarray_mtkparameters.jl")
+    end
+    @time @safetestset "EnsembleGPUArray PeriodicCallback" begin
+        include("ensemblegpuarray_periodic_callback.jl")
+    end
+    @time @safetestset "EnsembleGPUArray ModelingToolkit events" begin
+        include("ensemblegpuarray_mtk_events.jl")
     end
     @time @safetestset "Adaptive endpoint termination" begin
         include("gpu_kernel_de/adaptive_endpoint.jl")
@@ -149,6 +224,12 @@ if GROUP == "CUDA"
         end
         @time @safetestset "GPU Kernelized Stiff ODE ContinuousCallback" begin
             include("gpu_kernel_de/stiff_ode/gpu_ode_continuous_callbacks.jl")
+        end
+        @time @safetestset "GPU Kernelized ODE Multiple ContinuousCallbacks" begin
+            include("gpu_kernel_de/gpu_ode_multiple_continuous_callbacks.jl")
+        end
+        @time @safetestset "GPU Kernelized ODE ContinuousCallback allocations" begin
+            include("gpu_kernel_de/gpu_ode_continuous_callback_allocations.jl")
         end
         # device Random not implemented yet
         @time @safetestset "GPU Kernelized SDE Regression" begin

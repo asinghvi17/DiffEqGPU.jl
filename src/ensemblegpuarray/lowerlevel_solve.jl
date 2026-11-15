@@ -71,36 +71,30 @@ function vectorized_map_solve_up(prob, alg, ensemblealg, I, u0, p; kwargs...)
 
     len = length(prob.u0)
 
-    if SciMLBase.has_jac(prob.f)
-        if ensemblealg isa EnsembleGPUArray
-            backend = ensemblealg.backend
-            jac_prototype = allocate(backend, Float32, (len, len, length(I)))
-            fill!(jac_prototype, 0.0)
-        else
-            jac_prototype = zeros(Float32, len, len, length(I))
-        end
-
+    jac_prototype = batched_jac_prototype(prob, alg, ensemblealg, u0, length(I))
+    if jac_prototype !== nothing
         if prob.f.colorvec !== nothing
             colorvec = repeat(prob.f.colorvec, length(I))
         else
             colorvec = repeat(1:length(prob.u0), length(I))
         end
     else
-        jac_prototype = nothing
         colorvec = nothing
     end
 
     _callback = generate_callback(prob, length(I), ensemblealg; kwargs...)
-    prob = generate_problem(prob, u0, p, jac_prototype, colorvec)
+    ipiv = lu_pivots(jac_prototype)
+    prob = generate_problem(prob, u0, p, jac_prototype, colorvec, ipiv; alg)
 
     if hasproperty(alg, :linsolve)
-        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1))
+        _alg = remake(alg, linsolve = LinSolveGPUSplitFactorize(len, -1, ipiv))
     else
         _alg = alg
     end
 
+    norm, kwargs = batched_norm(len, u0, kwargs)
     return sol = solve(
-        prob, _alg; kwargs..., callback = _callback, merge_callbacks = false,
-        internalnorm = diffeqgpunorm
+        prob, _alg; internalnorm = norm, kwargs...,
+        callback = _callback, merge_callbacks = false
     )
 end

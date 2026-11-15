@@ -6,7 +6,8 @@ module DiffEqGPU
 using DocStringExtensions: DocStringExtensions
 using SciMLPublic: @public
 using EnzymeCore: within_autodiff
-using KernelAbstractions: KernelAbstractions, @Const, @index, @kernel, CPU
+using KernelAbstractions: KernelAbstractions, @Const, @groupsize, @index, @kernel, @localmem, @synchronize, @uniform,
+    CPU
 import KernelAbstractions: get_backend, allocate
 using SciMLBase: SciMLBase, CallbackSet, CheckInit, ContinuousCallback,
     DiscreteCallback, EnsembleDistributed, EnsembleProblem,
@@ -14,10 +15,12 @@ using SciMLBase: SciMLBase, CallbackSet, CheckInit, ContinuousCallback,
     ODEProblem, ReturnCode, SDEFunction, SDEProblem,
     VectorContinuousCallback, remake, terminate!
 using DiffEqBase: DiffEqBase, BrownFullBasicInit
-using LinearAlgebra: LinearAlgebra, I, LowerTriangular, NoPivot, RowMaximum,
-    SingularException, UpperTriangular, det
+using LinearAlgebra: LinearAlgebra, Diagonal, I, LowerTriangular, NoPivot, RowMaximum,
+    SingularException, UniformScaling, UpperTriangular, det, diag, isdiag
 using Distributed: Distributed, nprocs, pmap
 using ForwardDiff: ForwardDiff
+using ADTypes: ADTypes
+using FastPower: fastpower
 import ChainRulesCore
 import ChainRulesCore: NoTangent
 using RecursiveArrayTools: RecursiveArrayTools, VectorOfArray
@@ -40,6 +43,7 @@ using PrecompileTools: @compile_workload, @setup_workload
 using MuladdMacro: MuladdMacro, @muladd
 using Random: Random
 using Setfield: Setfield, @set, @set!
+using SparseArrays: SparseMatrixCSC, findnz, nnz, nzrange, rowvals, sparse
 using UnPack: @unpack
 # StaticArraysCore-owned type alias (re-exported by StaticArrays); used in dispatch.
 import StaticArrays: StaticVecOrMat
@@ -234,6 +238,9 @@ include("ensemblegpukernel/tableaus/kvaerno_tableaus.jl")
 
 include("utils.jl")
 include("algorithms.jl")
+include("ensemblegpuarray/initialization.jl")
+include("ensemblegpuarray/lanes.jl")
+include("ensemblegpuarray/lane_sparse.jl")
 include("solve.jl")
 export EnsembleProblem, EnsembleSolution, EnsembleSerial, EnsembleThreads,
     EnsembleDistributed
@@ -252,8 +259,10 @@ export terminate!
 # are used by packages that drive the ensemble solvers directly.
 @public EnsembleArrayAlgorithm, EnsembleKernelAlgorithm, GPUODEAlgorithm, GPUSDEAlgorithm,
     GPUODEImplicitAlgorithm, AbstractNLSolver, AbstractNLSolverCache, NLSolver,
-    make_prob_compatible, make_static_storage, maxthreads, maybe_prefer_blocks, lufact!,
-    vectorized_solve, vectorized_asolve, vectorized_map_solve
+    make_prob_compatible, make_static_storage, StaticAdaptor, maxthreads,
+    maybe_prefer_blocks, lufact!,
+    vectorized_solve, vectorized_asolve, vectorized_map_solve, gpu_affect_transform,
+    GPUArrayAffect, check_per_trajectory_dt, ComponentNorm
 
 @setup_workload begin
     @compile_workload begin

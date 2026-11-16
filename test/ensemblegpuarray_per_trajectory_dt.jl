@@ -236,6 +236,149 @@ const chain_func = (prob, ctx) -> remake(prob; p = prob.p .* (1 + 0.3 * (ctx.sim
     @test length(unique(s.stats.naccept for s in sparse_sol.u)) > 1
 end
 
+# The analytic Jacobian mode: `Rodas5P(autodiff = nothing)` evaluates the problem's own
+# `f.jac` (and `f.tgrad`) per trajectory instead of finite differences.
+const analytic_alg = Rodas5P(autodiff = nothing)
+function rober_jac!(J, u, p, t)
+    y1, y2, y3 = u
+    k1, k2, k3 = p
+    J[1, 1] = -k1
+    J[1, 2] = k3 * y3
+    J[1, 3] = k3 * y2
+    J[2, 1] = k1
+    J[2, 2] = -k3 * y3 - 2 * k2 * y2
+    J[2, 3] = -k3 * y2
+    J[3, 1] = 0
+    J[3, 2] = 2 * k2 * y2
+    J[3, 3] = 0
+    return nothing
+end
+rober_tgrad!(dT, u, p, t) = (fill!(dT, zero(eltype(dT))); nothing)
+# A Jacobian that is non-finite in an entry that is structurally zero.
+function rober_jac_nan!(J, u, p, t)
+    rober_jac!(J, u, p, t)
+    J[3, 1] = NaN
+    return nothing
+end
+
+@testset "Analytic Jacobian: Robertson matches each trajectory's own solve" begin
+    prob = ODEProblem(
+        ODEFunction(rober_ode!; jac = rober_jac!, tgrad = rober_tgrad!),
+        [1.0, 0.0, 0.0], (0.0, 100.0), rober_p
+    )
+    kwargs = (; abstol = 1.0e-8, reltol = 1.0e-6, saveat = 10.0)
+    eprob = EnsembleProblem(prob; prob_func = rober_func, safetycopy = false)
+    @test DiffEqGPU.check_per_trajectory_dt(prob, analytic_alg, lanes(); kwargs...) === nothing
+    sol = solve(eprob, analytic_alg, lanes(); trajectories = 8, kwargs...)
+    for i in 1:8
+        # OrdinaryDiffEq uses the problem's `jac` and `tgrad` too.
+        ref = solve(rober_func(prob, (; sim_id = i)), alg; kwargs...)
+        s = sol.u[i]
+        @test s.retcode == SciMLBase.ReturnCode.Success
+        @test s.t == ref.t
+        @test max_state_error(s, ref) < 1.0e-7
+        @test abs(s.stats.naccept - ref.stats.naccept) <= 1
+        @test abs(s.stats.nreject - ref.stats.nreject) <= 1
+    end
+end
+
+@testset "Analytic Jacobian: non-finite entries fail the trajectory unless sanitized" begin
+    prob = ODEProblem(
+        ODEFunction(rober_ode!; jac = rober_jac_nan!, tgrad = rober_tgrad!),
+        [1.0, 0.0, 0.0], (0.0, 100.0), rober_p
+    )
+    kwargs = (; abstol = 1.0e-8, reltol = 1.0e-6, saveat = 10.0)
+    eprob = EnsembleProblem(prob; prob_func = rober_func, safetycopy = false)
+    # By default the NaN reaches the iteration matrix and every trajectory fails.
+    strict = solve(eprob, analytic_alg, lanes(); trajectories = 4, kwargs...)
+    @test all(s -> s.retcode != SciMLBase.ReturnCode.Success, strict.u)
+    # `sanitize_jacobian = true` zeroes the entry, which is zero anyway, and reports it.
+    sanitized = @test_logs (:warn, r"sanitize_jacobian.*in 4 of 4 trajectories") solve(
+        eprob, analytic_alg, lanes(; sanitize_jacobian = true); trajectories = 4, kwargs...
+    )
+    good = remake(prob; f = ODEFunction(rober_ode!; jac = rober_jac!, tgrad = rober_tgrad!))
+    ref = solve(
+        EnsembleProblem(good; prob_func = rober_func, safetycopy = false), analytic_alg,
+        lanes(); trajectories = 4, kwargs...
+    )
+    for i in 1:4
+        @test sanitized.u[i].retcode == SciMLBase.ReturnCode.Success
+        @test sanitized.u[i].t == ref.u[i].t
+        @test sanitized.u[i].u == ref.u[i].u
+    end
+end
+
+# The chain's Jacobian written as the `nzval` of `chain_pattern`, as a generated sparse
+# Jacobian does: `out.nzval[e]` for every stored entry `e`, in CSC order.
+struct ChainNzvalJac{R, C}
+    rowval::R
+    colptr::C
+end
+function chain_entry(r, c, u, p)
+    n = chain_n
+    T = eltype(u)
+    if r <= n
+        c == r && return -p[r]
+        c == n + r && return one(T)
+        c == r - 1 && return one(T) / 10
+    else
+        k = r - n
+        c == n + mod1(k + 1, n) && return one(T)
+        c == k && return -cos(u[k])
+    end
+    return zero(T)
+end
+function (J::ChainNzvalJac)(out, u, p, t)
+    nz = out.nzval
+    for c in 1:(2 * chain_n), e in J.colptr[c]:(J.colptr[c + 1] - 1)
+        nz[e] = chain_entry(J.rowval[e], c, u, p)
+    end
+    return nothing
+end
+const chain_nzval_jac = ChainNzvalJac(Tuple(chain_pattern.rowval), Tuple(chain_pattern.colptr))
+function chain_dense_jac!(J, u, p, t)
+    for r in 1:(2 * chain_n), c in 1:(2 * chain_n)
+        J[r, c] = chain_entry(r, c, u, p)
+    end
+    return nothing
+end
+
+@testset "Analytic Jacobian: sparse jac_prototype, written as nzval" begin
+    kwargs = (; abstol = 1.0e-8, reltol = 1.0e-6, saveat = 0.5)
+    ens(prob) = EnsembleProblem(prob; prob_func = chain_func, safetycopy = false)
+    base = chain_problem(chain_pattern)
+    prob = remake(base; f = ODEFunction(chain!; mass_matrix = base.f.mass_matrix,
+        jac_prototype = chain_pattern, jac = chain_nzval_jac))
+    an = solve(ens(prob), analytic_alg, lanes(); trajectories = 6, kwargs...)
+    fd = solve(ens(base), alg, lanes(); trajectories = 6, kwargs...)
+    for i in 1:6
+        @test an.u[i].retcode == SciMLBase.ReturnCode.Success
+        @test max_state_error(an.u[i], fd.u[i]) < 1.0e-6
+    end
+    # A `jac` that indexes `J[r, c]` cannot write the per-trajectory `nzval`: the host
+    # check refuses it before any kernel runs.
+    bad = remake(base; f = ODEFunction(chain!; mass_matrix = base.f.mass_matrix,
+        jac_prototype = chain_pattern, jac = chain_dense_jac!))
+    @test_throws ArgumentError DiffEqGPU.check_per_trajectory_dt(bad, analytic_alg, lanes(); kwargs...)
+    # Generated Jacobians skip that host check (it would compile the whole Jacobian for
+    # the host); plain functions do not.
+    @test !DiffEqGPU.lane_generated_jac(chain_nzval_jac)
+end
+
+@testset "Analytic Jacobian: unsupported problems throw" begin
+    kwargs = (; saveat = 10.0)
+    # No `jac` to evaluate.
+    @test_throws ArgumentError DiffEqGPU.check_per_trajectory_dt(
+        rober_problems.ODE, analytic_alg, lanes(); kwargs...
+    )
+    # Out of place.
+    oop = ODEProblem(
+        ODEFunction{false}((u, p, t) -> -u; jac = (u, p, t) -> -Matrix(I, 3, 3)),
+        [1.0, 0.0, 0.0], (0.0, 1.0)
+    )
+    @test_throws ArgumentError DiffEqGPU.check_per_trajectory_dt(oop, analytic_alg, lanes(); kwargs...)
+end
+
 @testset "Sparse jac_prototype: the pieces" begin
     PJ = DiffEqGPU._lane_sparsity_pattern(chain_pattern, 2chain_n)
     sp = DiffEqGPU._lane_sparsity(PJ)

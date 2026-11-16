@@ -360,4 +360,7 @@ function DiffEqGPU.check_device_affect(
     )
 end
 
+# Generated Jacobians need no host-side contract check (see `DiffEqGPU.lane_generated_jac`).
+DiffEqGPU.lane_generated_jac(::ModelingToolkitBase.GeneratedFunctionWrapper) = true
+
 end

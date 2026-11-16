@@ -239,7 +239,7 @@ struct LaneStepper{T, Tt, M, S, V, I8, I32, BV, TB, CO, F, P, CB}
     callbacks::CB
     jacfn::Any    # `prob.f.jac` in `:analytic` Jacobian mode, else `nothing`
     tgradfn::Any  # `prob.f.tgrad` there, else `nothing` (finite-difference ∂f/∂t)
-    jacsan::Any   # B: `NaN`/`Inf` entries `_lane_jac_sanitize!` zeroed, else `nothing`
+    jacsan::Any   # B: entries `_lane_jac_sanitize!` zeroed with `sanitize_jacobian`, else `nothing`
     sparsity::Any   # `LaneSparsity` of a sparse `jac_prototype`, or `nothing` (dense)
     lu::Any         # `LaneSparseLU` once the pivot order is chosen, or `nothing`
     lu_scratch::Any # B × N scratch of the sparse factorization and solves
@@ -299,20 +299,22 @@ end
 # The `out` of a generated in-place sparse Jacobian, which writes `out.nzval[k]`
 # for every entry of the pattern: a lane's Jacobian buffer handed over through a
 # struct with that field — a `SparseMatrixCSC` cannot hold a per-lane device
-# view. `Jv` is the `B × nnz` lane-fastest storage; `parent(Jv)[:, i]` is lane
-# `i`'s `nzval`, in the CSC order of the `jac_prototype` — the same order the
-# generated Jacobian writes.
+# view. The sparse `J` is a `B × nnz` `PermutedDimsArray` (`[lane, entry]`) over
+# entry-fastest `nnz × B` storage (`_lane_values`), so `parent(J)[:, i]` is lane
+# `i`'s contiguous `nzval`, in the CSC order of the `jac_prototype` — the same
+# order the generated Jacobian writes.
 struct LaneSparseJac{V}
     nzval::V
 end
 
-# The generated Jacobian is evaluated pointwise, so indeterminate forms the
-# right-hand side never reaches — `x·sqrt(y)`/`x/y` products whose factors all
-# vanish at a degenerate state (the Sedan at rest has `phi = v = 0` over the
-# whole wheel/suspension block) — differentiate to `Inf`/`NaN` entries where a
-# finite difference stays finite. Zero them here: Newton only needs a bounded
-# iteration matrix, while one `NaN` entry makes `W`'s LU fail for the whole
-# lane. Returns the count of zeroed entries.
+# `sanitize_jacobian` (opt-in). A generated Jacobian is evaluated pointwise, so
+# indeterminate forms the right-hand side never reaches — `x·sqrt(y)`/`x/y`
+# products whose factors all vanish at a degenerate state, such as a vehicle
+# model at rest — differentiate to `Inf`/`NaN` entries where a finite difference
+# stays finite. One such entry makes `W`'s LU fail for the whole lane; zeroing
+# it keeps the iteration matrix bounded, which is enough for the Newton-type
+# Rosenbrock stages when the entry does not matter. Returns the count of zeroed
+# entries.
 function _lane_jac_sanitize!(nzval)
     n = zero(Int32)
     @inbounds for k in eachindex(nzval)
@@ -327,9 +329,11 @@ end
 
 # `f.jac` for the lanes that need a new Jacobian, each writing its `N × N` slice
 # of `J` or — for the `B × nnz` lane-fastest sparse storage — the `nzval` of its
-# column through a `LaneSparseJac` (see above). `nsan[i]` counts the entries
-# `_lane_jac_sanitize!` zeroed. The branch on the `J` layout is a constant
-# (`ndims` of a concrete type), so the dead side compiles away.
+# column through a `LaneSparseJac` (see above). With `sanitize_jacobian`,
+# `nsan[i]` counts the entries `_lane_jac_sanitize!` zeroed; without it, `nsan`
+# is `nothing` and the entries are left as they are. Both branches are on
+# types (`ndims` of a concrete type, `nsan === nothing`), so the dead sides
+# compile away.
 @kernel function lane_analytic_jac_kernel(
         jac, J, @Const(u), @Const(p), @Const(t), @Const(status), @Const(fresh), nsan
     )
@@ -338,11 +342,11 @@ end
         if ndims(J) == 2
             nzv = view(parent(J), :, i)
             jac(LaneSparseJac(nzv), view(u, :, i), ensemble_param(p, i), t[i])
-            nsan[i] += _lane_jac_sanitize!(nzv)
+            nsan === nothing || (nsan[i] += _lane_jac_sanitize!(nzv))
         else
             Ji = view(J, :, :, i)
             jac(Ji, view(u, :, i), ensemble_param(p, i), t[i])
-            nsan[i] += _lane_jac_sanitize!(Ji)
+            nsan === nothing || (nsan[i] += _lane_jac_sanitize!(Ji))
         end
     end
 end
@@ -856,12 +860,22 @@ function _lane_jacobian_mode(alg, f)
     )
 end
 
+# Whether `jac` is a generated function, for which `_check_lane_sparse_jac`
+# would compile the whole Jacobian for the host (minutes for a large model) to
+# learn nothing new: a generated sparse Jacobian writes `out.nzval` by
+# construction, and a generated dense one that cannot fails at kernel
+# compilation. The `ModelingToolkitBaseExt` extension adds the method for its
+# `GeneratedFunctionWrapper`.
+lane_generated_jac(::Any) = false
+
 # The sparse analytic Jacobian runs on the device as `jac(out, u, p, t)` with
 # `out` a `LaneSparseJac` over the lane's `nzval` — what a generated sparse
 # Jacobian (ModelingToolkit's `sparse = true`) writes, `out.nzval[k]` for every
 # entry of the pattern. A `jac` using `J[r, c]` or `nonzeros(J)` cannot run
 # there; call it once on the host so that it fails here and not in a kernel.
+# Skipped for generated Jacobians (`lane_generated_jac`).
 function _check_lane_sparse_jac(f, pattern, u0, p, t)
+    lane_generated_jac(f.jac) && return nothing
     out = LaneSparseJac(zeros(float(eltype(u0)), nnz(pattern)))
     try
         f.jac(out, u0, p, t)
@@ -1052,7 +1066,8 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
         dev(stops), dev(stop_mask), dev(savet), saves,
         LaneRodasTableau(T), LaneControllerOptions(T), abstol, reltol, dtmin, dtmax,
         maxiters, f, p, callbacks, jacfn, tgradfn,
-        analytic ? lv(Int32(0), Int32) : nothing, sparsity, nothing,
+        analytic && ensemblealg.sanitize_jacobian ? lv(Int32(0), Int32) : nothing,
+        sparsity, nothing,
         pattern === nothing ? nothing : _lane_values(u0, T, B, N),
         pattern === nothing ? nothing : lv(one(T), T), ensemblealg.pivot_threshold,
         pattern === nothing ? nothing : lv(false, Bool),
@@ -1096,8 +1111,9 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
     end
     nsaved = Array(st.save_idx) .- 1
     jac_sanitized = st.jacsan === nothing ? nothing : Array(st.jacsan)
-    nsan = jac_sanitized === nothing ? 0 : sum(jac_sanitized)
-    iszero(nsan) || @warn "the analytic Jacobian produced $nsan non-finite (NaN/Inf) entries, which were replaced by zero"
+    if jac_sanitized !== nothing && any(!iszero, jac_sanitized)
+        @warn "`sanitize_jacobian`: the analytic Jacobian had $(sum(jac_sanitized)) non-finite (NaN/Inf) entries, replaced by zero, in $(count(!iszero, jac_sanitized)) of $B trajectories"
+    end
     return (;
         savet, saves = Array(st.saves), nsaved, status,
         naccept = Array(st.naccept), nreject = Array(st.nreject), p = st.p,

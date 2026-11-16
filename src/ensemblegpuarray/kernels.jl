@@ -59,61 +59,6 @@ end
     return nothing
 end
 
-# Trait for a function generated as a chain of block functions that exchange
-# temporaries through a scratch vector — the `BlockifiedFunction`/
-# `FusedBlockifiedFunction` of DyadParameterAnalysis' `Blockify` pass:
-# `(funcs, scratch_len)` where every `funcs[k]` is called `funcs[k](S, args...)`
-# in order, `S` a per-lane scratch column. A `FusedBlockifiedFunction` reports
-# its whole chain as a single `FusedBlocks` callable, so `length(funcs) == 1`
-# and every launch site below emits one kernel instead of one per block.
-# `nothing` for an ordinary function. DyadParameterAnalysis' DiffEqGPU
-# extension adds the methods for the blockified types.
-lane_blockified(::Any) = nothing
-
-# Upper bound on the device memory the per-lane scratch columns of a blockified
-# function may take (`scratch_len × threads` elements), shared by the lane
-# stepper and the batched solvers.
-const BLOCK_SCRATCH_LIMIT = 8 << 30
-
-# Per-lane parameter argument, physical time and output scale of a block
-# evaluation: `ensemble_param`/`t` unchanged for ordinary parameters; a
-# `ParamWrapper` lane carries its own parameters and time span (the normalized
-# time path), whose right-hand side is scaled by the span.
-@inline _lane_pt(p, i, t) = (ensemble_param(p, i), t, nothing)
-@inline function _lane_pt(params::AbstractArray{<:ParamWrapper}, i, t)
-    @inbounds pw = params[i]
-    scale = pw.data[2] - pw.data[1]
-    return pw.params, scale * t + pw.data[1], scale
-end
-
-# Evaluate one block function of a blockified right-hand side for lane `i`:
-# `blk(S, du, u, p_i, t_i)` with `S` the lane's scratch column. `doscale` is set
-# on the last block only and applies the normalized-time output scaling (the
-# `ParamWrapper` path) once the whole chain has run.
-@inline function _lane_call_blk!(blk, S, du, u, p, i, t, doscale)
-    pi, ti, sc = _lane_pt(p, i, t)
-    blk(S, du, u, pi, ti)
-    if doscale && sc !== nothing
-        @inbounds for k in eachindex(du)
-            du[k] = du[k] * sc
-        end
-    end
-    return nothing
-end
-
-# One block function `blk` of a blockified right-hand side over all
-# trajectories: `blk(S[:, i], du[:, i], u[:, i], p_i, t)` — the batched
-# counterpart of `gpu_kernel`. `doscale` is `true` on the last block's launch
-# (see `_lane_call_blk!`).
-@kernel function gpu_blk_kernel(
-        blk, scratch, du, @Const(u), @Const(p), @Const(t), @Const(doscale)
-    )
-    i = @index(Global, Linear)
-    @views @inbounds _lane_call_blk!(
-        blk, scratch[:, i], du[:, i], u[:, i], p, i, t, doscale
-    )
-end
-
 @kernel function gpu_kernel(f, du, @Const(u), @Const(p), @Const(t))
     i = @index(Global, Linear)
     @views @inbounds trajectory_rhs!(f, Val(true), du[:, i], u[:, i], p, i, t)
@@ -337,37 +282,6 @@ end
     end
 end
 
-# One block of a blockified in-place Jacobian `jac` over all trajectories:
-# `blk(S[:, i], W[:, :, i], u[:, i], p_i, t)` — the `batched_jac_kernel`
-# counterpart for a `BlockifiedFunction`. The `ParamWrapper` variant scales `W`
-# by the lane's time span on the last block, as `batched_jac_kernel` does.
-@kernel function batched_blk_jac_kernel(
-        blk, scratch, W, @Const(u), @Const(p), @Const(t), @Const(doscale)
-    )
-    i = @index(Global, Linear)
-    _W = @inbounds @view(W[:, :, i])
-    @views @inbounds blk(scratch[:, i], _W, u[:, i], ensemble_param(p, i), t)
-end
-
-@kernel function batched_blk_jac_kernel(
-        blk, scratch, W, @Const(u),
-        @Const(params::AbstractArray{ParamWrapper{P, T}}),
-        @Const(t), @Const(doscale)
-    ) where {P, T}
-    i = @index(Global, Linear)
-    _W = @inbounds @view(W[:, :, i])
-    @inbounds p = params[i].params
-    @inbounds tspan = params[i].data
-    t_phys = (tspan[2] - tspan[1]) * t + tspan[1]
-    @views @inbounds blk(scratch[:, i], _W, u[:, i], p, t_phys)
-    if doscale
-        scale = tspan[2] - tspan[1]
-        @inbounds for j in eachindex(_W)
-            _W[j] = _W[j] * scale
-        end
-    end
-end
-
 # Forward-mode seeding for the batched Jacobian: every trajectory's states `j0, …, j0 + C - 1`
 # get the unit partials `1, …, C`, all other states zero partials.
 @kernel function seed_jacobian_duals_kernel(ud, @Const(u), @Const(j0))
@@ -432,65 +346,6 @@ end
         else
             for k in 1:N
                 W[k, j, i] = (fpc[k] - f0[k, i]) / h
-            end
-        end
-    end
-end
-
-# The three phases `fd_jacobian_kernel` takes for a blockified right-hand side,
-# launched as one kernel per block so each kernel's register and stack use
-# stays bounded by the block. `fd_setup_kernel` fills thread `g`'s perturbed
-# state copy `up[g, :]` for difference `ev`, `fd_blk_eval_kernel` runs block
-# function `blk` of it into `out[g, :]` with the thread's own scratch column,
-# and `fd_combine_kernel` writes the difference quotients into the Jacobian
-# columns. `h` is recomputed from the unperturbed state exactly as
-# `fd_jacobian_kernel` forms it, so the differences agree bitwise.
-@kernel function fd_setup_kernel(
-        up, @Const(u), @Const(jlo), @Const(ncols), @Const(rel), @Const(ev), @Const(central)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncols + 1
-    j = jlo + (g - 1) % ncols
-    N = size(u, 1)
-    @inbounds begin
-        uc = view(up, g, :)
-        for k in 1:N
-            uc[k] = u[k, i]
-        end
-        uj = u[j, i]
-        h = (uj + rel * max(one(uj), abs(uj))) - uj
-        uc[j] = ev == 1 ? uj + rel * max(one(uj), abs(uj)) : uj - h
-    end
-end
-
-@kernel function fd_blk_eval_kernel(
-        blk, S, out, @Const(up), @Const(p), @Const(t), @Const(ncols), @Const(doscale)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncols + 1
-    @views @inbounds _lane_call_blk!(
-        blk, S[:, g], out[g, :], up[g, :], p, i, t, doscale
-    )
-end
-
-@kernel function fd_combine_kernel(
-        W, @Const(fp), @Const(fm), @Const(u), @Const(f0), @Const(jlo), @Const(ncols),
-        @Const(rel), @Const(central)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncols + 1
-    j = jlo + (g - 1) % ncols
-    N = size(u, 1)
-    @inbounds begin
-        uj = u[j, i]
-        h = (uj + rel * max(one(uj), abs(uj))) - uj
-        if central
-            for k in 1:N
-                W[k, j, i] = (fp[g, k] - fm[g, k]) / (2 * h)
-            end
-        else
-            for k in 1:N
-                W[k, j, i] = (fp[g, k] - f0[k, i]) / h
             end
         end
     end

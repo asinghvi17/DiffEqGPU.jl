@@ -165,7 +165,7 @@ the evaluations.
 Each launch covers `ncols` columns: enough that `ncols * ntraj` reaches `target_threads`
 threads, but no more than its per-thread copies of the state fit in `scratch_bytes`.
 """
-struct FDBatchedJacobian{F, IIP, BF, U, S, BS}
+struct FDBatchedJacobian{F, IIP, BF, U, S}
     rhs::F
     iip::IIP
     batched_f::BF
@@ -175,7 +175,6 @@ struct FDBatchedJacobian{F, IIP, BF, U, S, BS}
     fm::S
     ncols::Int
     central::Bool
-    blkscratch::BS   # scratch_len × (ncols·ntraj) for a blockified `rhs`, else empty
 end
 
 # Threads per launch that saturate current GPUs with a heavy right-hand side, and the memory
@@ -197,14 +196,7 @@ function FDBatchedJacobian(
     fp = similar(u0, ncols * ntraj, N)
     fm = central ? similar(u0, ncols * ntraj, N) : similar(u0, 0, N)
     f0 = similar(u0, central ? (N, 0) : (N, ntraj))
-    # A blockified right-hand side needs `scratch_len` scratch entries per
-    # perturbed-evaluation thread.
-    b = lane_blockified(rhs)
-    blkscratch = b === nothing ? similar(u0, 0, 0) :
-        _block_scratch(u0, last(b), ncols * ntraj, "the blockified right-hand side")
-    return FDBatchedJacobian(
-        rhs, iip, batched_f, f0, up, fp, fm, ncols, central, blkscratch
-    )
+    return FDBatchedJacobian(rhs, iip, batched_f, f0, up, fp, fm, ncols, central)
 end
 
 function (J::FDBatchedJacobian)(W, u, p, t)
@@ -212,37 +204,14 @@ function (J::FDBatchedJacobian)(W, u, p, t)
     N, ntraj = size(u)
     T = real(eltype(u))
     rel = J.central ? cbrt(eps(T)) : sqrt(eps(T))
-    b = lane_blockified(J.rhs)
     J.central || J.batched_f(J.f0, u, p, t)
     for jlo in 1:J.ncols:N
         ncols = min(J.ncols, N - jlo + 1)
         n = ncols * ntraj
-        wgs = workgroupsize(version, n)
-        if b === nothing
-            fd_jacobian_kernel(version)(
-                J.rhs, J.iip, W, J.up, J.fp, J.fm, u, J.f0, p, t, jlo, ncols, rel,
-                J.central; ndrange = n, workgroupsize = wgs
-            )
-        else
-            funcs = first(b)
-            nblk = length(funcs)
-            for ev in 1:(J.central ? 2 : 1)
-                fd_setup_kernel(version)(
-                    J.up, u, jlo, ncols, rel, ev, J.central;
-                    ndrange = n, workgroupsize = wgs
-                )
-                for (k, blk) in enumerate(funcs)
-                    fd_blk_eval_kernel(version)(
-                        blk, J.blkscratch, ev == 1 ? J.fp : J.fm, J.up, p, t,
-                        ncols, k == nblk; ndrange = n, workgroupsize = wgs
-                    )
-                end
-            end
-            fd_combine_kernel(version)(
-                W, J.fp, J.fm, u, J.f0, jlo, ncols, rel, J.central;
-                ndrange = n, workgroupsize = wgs
-            )
-        end
+        fd_jacobian_kernel(version)(
+            J.rhs, J.iip, W, J.up, J.fp, J.fm, u, J.f0, p, t, jlo, ncols, rel, J.central;
+            ndrange = n, workgroupsize = workgroupsize(version, n)
+        )
     end
     return nothing
 end
@@ -335,86 +304,6 @@ function batched_Wfact_t(jac, isinplace::Bool, mass_diag, ipiv)
     return batched_Wfact_t(AnalyticBatchedJacobian{isinplace}(jac), mass_diag, ipiv)
 end
 
-# The `scratch_len × nthreads` device buffer a blockified function's per-lane
-# scratch columns take, refused beyond `BLOCK_SCRATCH_LIMIT`.
-function _block_scratch(u0, scratch_len, nthreads, what)
-    nbytes = scratch_len * nthreads * sizeof(eltype(u0))
-    nbytes > BLOCK_SCRATCH_LIMIT && throw(
-        ArgumentError(
-            "$what needs $(Base.format_bytes(nbytes)) of per-lane scratch \
-             ($scratch_len temporaries × $nthreads threads), over the \
-             $(Base.format_bytes(BLOCK_SCRATCH_LIMIT)) limit — reduce the batch \
-             size or `blockify_temps`."
-        )
-    )
-    return similar(u0, eltype(u0), scratch_len, nthreads)
-end
-
-# The batched `(du, u, p, t) -> nothing` `generate_problem` wraps a per-trajectory
-# function in: `kernel` for an ordinary `f`; one `gpu_blk_kernel` launch per
-# block of a blockified `f` (`lane_blockified`), run in order over a scratch of
-# `scratch_len` columns per trajectory.
-function _batched_callable(f, kernel, u0)
-    b = lane_blockified(f)
-    b === nothing || return _batched_callable_blks(first(b), last(b), u0)
-    return let f = f, kernel = kernel
-        function (du, u, p, t)
-            version = get_backend(u)
-            wgs = workgroupsize(version, size(u, 2))
-            return kernel(version)(
-                f, du, u, p, t; ndrange = size(u, 2),
-                workgroupsize = wgs
-            )
-        end
-    end
-end
-
-function _batched_callable_blks(funcs, scratch_len, u0)
-    n = length(funcs)
-    scratch = _block_scratch(u0, scratch_len, size(u0, 2), "the blockified function")
-    return let funcs = funcs, scratch = scratch
-        function (du, u, p, t)
-            version = get_backend(u)
-            wgs = workgroupsize(version, size(u, 2))
-            for (k, blk) in enumerate(funcs)
-                gpu_blk_kernel(version)(
-                    blk, scratch, du, u, p, t, k == n;
-                    ndrange = size(u, 2), workgroupsize = wgs
-                )
-            end
-            return nothing
-        end
-    end
-end
-
-# The `fill_jacobian!(W, u, p, t)` `batched_Wfact_t` wraps: an
-# `AnalyticBatchedJacobian` for an ordinary `jac`; for a blockified one, a
-# callable launching `batched_blk_jac_kernel` per block over the same per-lane
-# scratch layout.
-function _batched_jac_filler(jac, isinplace::Bool, u0)
-    b = lane_blockified(jac)
-    b === nothing && return AnalyticBatchedJacobian{isinplace}(jac)
-    isinplace || throw(
-        ArgumentError("a blockified Jacobian is in-place only")
-    )
-    funcs = first(b)
-    n = length(funcs)
-    scratch = _block_scratch(u0, last(b), size(u0, 2), "the blockified Jacobian")
-    return let funcs = funcs, scratch = scratch
-        function (W, u, p, t)
-            version = get_backend(u)
-            wgs = workgroupsize(version, size(u, 2))
-            for (k, blk) in enumerate(funcs)
-                batched_blk_jac_kernel(version)(
-                    blk, scratch, W, u, p, t, k == n;
-                    ndrange = size(u, 2), workgroupsize = wgs
-                )
-            end
-            return nothing
-        end
-    end
-end
-
 function generate_problem(
         prob::SciMLBase.AbstractODEProblem,
         u0,
@@ -424,19 +313,23 @@ function generate_problem(
         ipiv = nothing;
         alg = nothing
     )
-    _f = _batched_callable(
-        prob.f.f, DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop, u0
-    )
+    _f = let f = prob.f.f, kernel = DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop
+        function (du, u, p, t)
+            version = get_backend(u)
+            wgs = workgroupsize(version, size(u, 2))
+            return kernel(version)(
+                f, du, u, p, t; ndrange = size(u, 2),
+                workgroupsize = wgs
+            )
+        end
+    end
 
     mass_matrix, mass_diag = batched_mass_matrix(prob.f.mass_matrix, u0)
 
     # Without the problem's `jac`, a stiff solve (signalled by `jac_prototype`) differentiates
     # the batched right-hand side instead.
     _Wfact!_t = if SciMLBase.has_jac(prob.f)
-        batched_Wfact_t(
-            _batched_jac_filler(prob.f.jac, DiffEqBase.isinplace(prob), u0),
-            mass_diag, ipiv
-        )
+        batched_Wfact_t(prob.f.jac, DiffEqBase.isinplace(prob), mass_diag, ipiv)
     elseif jac_prototype !== nothing
         batched_Wfact_t(
             batched_jacobian(
@@ -449,9 +342,19 @@ function generate_problem(
     end
 
     if SciMLBase.has_tgrad(prob.f)
-        _tgrad = _batched_callable(
-            prob.f.tgrad, DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop, u0
-        )
+        _tgrad = let tgrad = prob.f.tgrad,
+                kernel = DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop
+
+            function (J, u, p, t)
+                version = get_backend(u)
+                wgs = workgroupsize(version, size(u, 2))
+                return kernel(version)(
+                    tgrad, J, u, p, t;
+                    ndrange = size(u, 2),
+                    workgroupsize = wgs
+                )
+            end
+        end
     else
         _tgrad = nothing
     end
@@ -485,27 +388,50 @@ function generate_problem(
         )
     end
 
-    _f = _batched_callable(
-        prob.f.f, DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop, u0
-    )
+    _f = let f = prob.f.f, kernel = DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop
+        function (du, u, p, t)
+            version = get_backend(u)
+            wgs = workgroupsize(version, size(u, 2))
+            return kernel(version)(
+                f, du, u, p, t;
+                ndrange = size(u, 2),
+                workgroupsize = wgs
+            )
+        end
+    end
 
-    _g = _batched_callable(
-        prob.f.g, DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop, u0
-    )
+    _g = let f = prob.f.g, kernel = DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop
+        function (du, u, p, t)
+            version = get_backend(u)
+            wgs = workgroupsize(version, size(u, 2))
+            return kernel(version)(
+                f, du, u, p, t;
+                ndrange = size(u, 2),
+                workgroupsize = wgs
+            )
+        end
+    end
 
     _Wfact!_t = if SciMLBase.has_jac(prob.f)
-        batched_Wfact_t(
-            _batched_jac_filler(prob.f.jac, DiffEqBase.isinplace(prob), u0),
-            nothing, ipiv
-        )
+        batched_Wfact_t(prob.f.jac, DiffEqBase.isinplace(prob), nothing, ipiv)
     else
         nothing
     end
 
     if SciMLBase.has_tgrad(prob.f)
-        _tgrad = _batched_callable(
-            prob.f.tgrad, DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop, u0
-        )
+        _tgrad = let tgrad = prob.f.tgrad,
+                kernel = DiffEqBase.isinplace(prob) ? gpu_kernel : gpu_kernel_oop
+
+            function (J, u, p, t)
+                version = get_backend(u)
+                wgs = workgroupsize(version, size(u, 2))
+                return kernel(version)(
+                    tgrad, J, u, p, t;
+                    ndrange = size(u, 2),
+                    workgroupsize = wgs
+                )
+            end
+        end
     else
         _tgrad = nothing
     end

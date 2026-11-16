@@ -360,11 +360,4 @@ function DiffEqGPU.check_device_affect(
     )
 end
 
-# A `jac` generated with `jac_chunk_size` is a `ChunkedJacobian`: one function
-# per contiguous `nzval` range, each launched as its own kernel so the generated
-# code stays small enough for `ptxas` & co.
-function DiffEqGPU.lane_jac_chunks(cj::ModelingToolkitBase.ChunkedJacobian)
-    return zip(cj.funcs, cj.ranges)
-end
-
 end

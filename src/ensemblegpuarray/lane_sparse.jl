@@ -430,56 +430,6 @@ end
     end
 end
 
-# `lane_fd_jacobian_sparse_kernel` split for a blockified right-hand side, in
-# the same three phases as the dense variant: `lane_fd_setup_sparse_kernel`
-# fills thread `g`'s perturbed state for difference `ev`,
-# `lane_blk_fd_eval_kernel` (defined with the dense ones, `per_lane = nc` here)
-# runs one block function over it, and `lane_fd_combine_sparse_kernel` writes
-# the difference quotients into the `nzval` slots.
-@kernel function lane_fd_setup_sparse_kernel(
-        up, @Const(u), @Const(clo), @Const(ncolors), @Const(rel), @Const(ev),
-        @Const(status), @Const(fresh), @Const(sp)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncolors + 1
-    c = clo + (g - 1) % ncolors
-    N = size(u, 1)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        cols = sp.color_ptr[c]:(sp.color_ptr[c + 1] - 1)
-        uc = view(up, g, :)
-        for k in 1:N
-            uc[k] = u[k, i]
-        end
-        for q in cols
-            j = sp.color_cols[q]
-            uj = u[j, i]
-            uc[j] = ev == 1 ? uj + rel * max(one(uj), abs(uj)) :
-                uj - ((uj + rel * max(one(uj), abs(uj))) - uj)
-        end
-    end
-end
-
-@kernel function lane_fd_combine_sparse_kernel(
-        Jv, @Const(fp), @Const(fm), @Const(u), @Const(f0), @Const(clo), @Const(ncolors),
-        @Const(rel), @Const(central), @Const(status), @Const(fresh), @Const(sp)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncolors + 1
-    c = clo + (g - 1) % ncolors
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        cols = sp.color_ptr[c]:(sp.color_ptr[c + 1] - 1)
-        for q in cols
-            j = sp.color_cols[q]
-            uj = u[j, i]
-            h = (uj + rel * max(one(uj), abs(uj))) - uj
-            for e in sp.colptr[j]:(sp.colptr[j + 1] - 1)
-                r = sp.rowval[e]
-                Jv[i, e] = central ? (fp[g, r] - fm[g, r]) / (2 * h) : (fp[g, r] - f0[r, i]) / h
-            end
-        end
-    end
-end
-
 # W = J - M / (dt γ) gathered into the slots, then factorized in place by the operation
 # list. `d0` keeps the diagonal of the permuted W before elimination, for the pivot
 # check; `pivot_min` keeps, per lane, the smallest |U[k, k]| / |W[k, k]| seen in the solve.

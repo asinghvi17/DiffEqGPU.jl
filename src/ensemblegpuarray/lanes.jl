@@ -249,8 +249,6 @@ struct LaneStepper{T, Tt, M, S, V, I8, I32, BV, TB, CO, F, P, CB}
     dense_fallback::Any
     norm_weights::Any # N weights of a `ComponentNorm` (1 kept, 0 not), or `nothing`
     nkeep::Int      # the number of components in the error norm
-    scratch::Any    # temps × B scratch of a blockified f/tgrad/jac, or `nothing`
-    fdscratch::Any  # temps × (ncols·B) per-thread scratch for FD launches, or `nothing`
     backend::Any
 end
 
@@ -349,154 +347,6 @@ end
     end
 end
 
-# Iterate the analytic sparse Jacobian's pieces when `prob.f.jac` was generated
-# chunked (`ModelingToolkitBase.ChunkedJacobian`: each function writes one
-# contiguous `nzval` range, so its generated code stays small enough to compile
-# as a GPU kernel). Returns `nothing` for a single function — the
-# `lane_analytic_jac_kernel` path. The `ModelingToolkitBaseExt` extension adds
-# the method for `ChunkedJacobian`.
-lane_jac_chunks(::Any) = nothing
-
-# One `ChunkedJacobian` piece per launch: `jac` writes `nzv[lo:hi]` of every
-# fresh lane's `nzval` — the same CSC order as `lane_analytic_jac_kernel`, but
-# the function takes the raw `nzval` view rather than `LaneSparseJac` — then
-# sanitizes only that range. The pieces' ranges partition `1:nnz`, so the
-# launches together reproduce the single-kernel sanitize.
-@kernel function lane_analytic_jac_sparse_chunk_kernel(
-        jac, J, @Const(u), @Const(p), @Const(t), @Const(status), @Const(fresh), nsan,
-        @Const(lo), @Const(hi)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        nzv = view(parent(J), :, i)
-        jac(nzv, view(u, :, i), ensemble_param(p, i), t[i])
-        nsan[i] += _lane_jac_sanitize!(view(nzv, lo:hi))
-    end
-end
-
-# ---------------------------------------------------------------------------------------
-# Blockified functions. A function DyadParameterAnalysis' `Blockify` produced is a chain
-# `funcs[1], …, funcs[K]` (`lane_blockified`), every `funcs[k]` called
-# `funcs[k](S, args...)` with the original arguments plus a scratch vector `S` carrying the
-# temporaries that cross block boundaries. The chain runs as `K` kernel launches so each
-# kernel's register and stack use stays bounded by the block — or as a single launch when
-# the trait reports the chain fused into one `FusedBlocks` callable (the `@noinline` block
-# calls keep their separate register scopes inside it). The launches below are the
-# block counterparts of the single-function kernels above, and `S[:, i]` is lane `i`'s
-# column of `st.scratch` (`st.fdscratch` for the per-thread finite-difference launches).
-
-# `blk(S[:, i], du[:, i], u[:, i], p_i, t[i] + cs dt[i])` — the blockified
-# `lane_rhs_kernel`.
-@kernel function lane_blk_rhs_kernel(
-        blk, scratch, du, @Const(u), @Const(p), @Const(t), @Const(dt), @Const(cs),
-        @Const(status), @Const(fresh), @Const(only_fresh), @Const(doscale)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && (!only_fresh || fresh[i])
-        @views _lane_call_blk!(
-            blk, scratch[:, i], du[:, i], u[:, i], p, i, t[i] + cs * dt[i], doscale
-        )
-    end
-end
-
-# `blk(S[:, i], du[:, i], uprev[:, i], p_i, th)` at the forward-difference time
-# `th` of `lane_tgrad_kernel`; `lane_tgrad_combine_kernel` then forms `dT`.
-@kernel function lane_blk_tgrad_eval_kernel(
-        blk, scratch, du, @Const(uprev), @Const(p), @Const(t), @Const(rel),
-        @Const(status), @Const(fresh), @Const(doscale)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        ti = t[i]
-        th = ti + rel * max(abs(ti), one(ti))
-        @views _lane_call_blk!(blk, scratch[:, i], du[:, i], uprev[:, i], p, i, th, doscale)
-    end
-end
-
-# `dT = (f(uprev, th) - fsal) / h`, after the block chain filled `du` — the
-# second half of `lane_tgrad_kernel`.
-@kernel function lane_tgrad_combine_kernel(
-        dT, @Const(du), @Const(fsal), @Const(t), @Const(rel), @Const(status), @Const(fresh)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        ti = t[i]
-        th = ti + rel * max(abs(ti), one(ti))
-        h = th - ti
-        for k in 1:size(dT, 1)
-            dT[k, i] = (du[k, i] - fsal[k, i]) / h
-        end
-    end
-end
-
-# `blk(S[:, i], dT[:, i], uprev[:, i], p_i, t[i])` — the blockified
-# `lane_analytic_tgrad_kernel`.
-@kernel function lane_blk_analytic_tgrad_kernel(
-        blk, scratch, dT, @Const(uprev), @Const(p), @Const(t), @Const(status), @Const(fresh)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        @views blk(scratch[:, i], dT[:, i], uprev[:, i], ensemble_param(p, i), t[i])
-    end
-end
-
-# `blk(S[:, i], out_i, u[:, i], p_i, t[i])` — the blockified
-# `lane_analytic_jac_kernel`, `out_i` a `LaneSparseJac` or the `N × N` slice as
-# there. The sanitize runs separately (`lane_jac_sanitize_kernel`) once the
-# last block has landed.
-@kernel function lane_blk_analytic_jac_kernel(
-        blk, scratch, J, @Const(u), @Const(p), @Const(t), @Const(status), @Const(fresh)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        if ndims(J) == 2
-            nzv = view(parent(J), :, i)
-            blk(view(scratch, :, i), LaneSparseJac(nzv), view(u, :, i),
-                ensemble_param(p, i), t[i])
-        else
-            blk(view(scratch, :, i), view(J, :, :, i), view(u, :, i),
-                ensemble_param(p, i), t[i])
-        end
-    end
-end
-
-# The sanitize pass of `lane_analytic_jac_kernel`, standalone so it can run
-# after the whole block chain of a blockified Jacobian.
-@kernel function lane_jac_sanitize_kernel(J, @Const(status), @Const(fresh), nsan)
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        if ndims(J) == 2
-            nsan[i] += _lane_jac_sanitize!(view(parent(J), :, i))
-        else
-            nsan[i] += _lane_jac_sanitize!(view(J, :, :, i))
-        end
-    end
-end
-
-# `blk(S[:, i], nzv_i, u[:, i], p_i, t[i])` — one block of a blockified
-# `ChunkedJacobian` piece, `nzv_i` the lane's raw `nzval` as in
-# `lane_analytic_jac_sparse_chunk_kernel`. Sanitizing the piece's range is
-# `lane_jac_sanitize_range_kernel`'s job, run after the piece's last block.
-@kernel function lane_blk_jac_chunk_kernel(
-        blk, scratch, J, @Const(u), @Const(p), @Const(t), @Const(status), @Const(fresh)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        nzv = view(parent(J), :, i)
-        blk(view(scratch, :, i), nzv, view(u, :, i), ensemble_param(p, i), t[i])
-    end
-end
-
-@kernel function lane_jac_sanitize_range_kernel(
-        J, @Const(status), @Const(fresh), nsan, @Const(lo), @Const(hi)
-    )
-    i = @index(Global, Linear)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        nzv = view(parent(J), :, i)
-        nsan[i] += _lane_jac_sanitize!(view(nzv, lo:hi))
-    end
-end
-
 # `fd_jacobian_kernel` for the lanes that need a new Jacobian, at their own times. The central
 # differences' two evaluations go through one call of the right-hand side, so that they share
 # its compiled code (two inlined copies may round differently).
@@ -520,71 +370,6 @@ end
             uc[j] = ev == 1 ? uj + rel * max(one(uj), abs(uj)) : uj - h
             trajectory_rhs!(f, iip, ev == 1 ? view(fp, g, :) : view(fm, g, :), uc, p, i, ti)
         end
-        if central
-            for k in 1:N
-                J[k, j, i] = (fp[g, k] - fm[g, k]) / (2 * h)
-            end
-        else
-            for k in 1:N
-                J[k, j, i] = (fp[g, k] - f0[k, i]) / h
-            end
-        end
-    end
-end
-
-# `lane_fd_jacobian_kernel` split for a blockified right-hand side — the same
-# three phases as `fd_setup_kernel`/`fd_blk_eval_kernel`/`fd_combine_kernel`,
-# with the lane guards: `lane_fd_setup_kernel` fills thread `g`'s perturbed
-# state for difference `ev`, `lane_blk_fd_eval_kernel` runs one block function
-# over it, `lane_fd_combine_kernel` writes the difference quotients. `h` is
-# recomputed exactly as `lane_fd_jacobian_kernel` forms it.
-@kernel function lane_fd_setup_kernel(
-        up, @Const(u), @Const(jlo), @Const(ncols), @Const(rel), @Const(ev),
-        @Const(status), @Const(fresh)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncols + 1
-    j = jlo + (g - 1) % ncols
-    N = size(u, 1)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        uc = view(up, g, :)
-        for k in 1:N
-            uc[k] = u[k, i]
-        end
-        uj = u[j, i]
-        h = (uj + rel * max(one(uj), abs(uj))) - uj
-        uc[j] = ev == 1 ? uj + rel * max(one(uj), abs(uj)) : uj - h
-    end
-end
-
-# `blk(S[:, g], out[g, :], up[g, :], p_i, t[i])` — one block of the blockified
-# right-hand side on thread `g`'s perturbed state, `per_lane` the number of
-# threads per lane (`ncols` dense, `nc` for a sparse color range), scratch
-# column per thread.
-@kernel function lane_blk_fd_eval_kernel(
-        blk, scratch, out, @Const(up), @Const(p), @Const(t), @Const(per_lane),
-        @Const(status), @Const(fresh), @Const(doscale)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ per_lane + 1
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        @views _lane_call_blk!(
-            blk, scratch[:, g], out[g, :], up[g, :], p, i, t[i], doscale
-        )
-    end
-end
-
-@kernel function lane_fd_combine_kernel(
-        J, @Const(fp), @Const(fm), @Const(u), @Const(f0), @Const(jlo), @Const(ncols),
-        @Const(rel), @Const(central), @Const(status), @Const(fresh)
-    )
-    g = @index(Global, Linear)
-    i = (g - 1) ÷ ncols + 1
-    j = jlo + (g - 1) % ncols
-    N = size(u, 1)
-    @inbounds if status[i] == LANE_ACTIVE && fresh[i]
-        uj = u[j, i]
-        h = (uj + rel * max(one(uj), abs(uj))) - uj
         if central
             for k in 1:N
                 J[k, j, i] = (fp[g, k] - fm[g, k]) / (2 * h)
@@ -1194,55 +979,6 @@ function _lane_settings(prob, alg, ensemblealg; adaptive = true, kwargs...)
     )
 end
 
-# The per-lane scratch length `f` needs as columns of the stepper's `scratch`
-# buffer: `scratch_len` of a blockified function (`lane_blockified`), 0 for an
-# ordinary one.
-_lane_scratch_len(::Nothing) = 0
-function _lane_scratch_len(f)
-    b = lane_blockified(f)
-    return b === nothing ? 0 : last(b)
-end
-
-# The most scratch a Jacobian needs: `scratch_len` for a single blockified
-# function, the maximum over the pieces of a `ChunkedJacobian` (each piece may
-# be blockified on its own).
-function _lane_jac_scratch_len(jacfn)
-    chunks = lane_jac_chunks(jacfn)
-    chunks === nothing && return _lane_scratch_len(jacfn)
-    len = 0
-    for (c, _) in chunks
-        len = max(len, _lane_scratch_len(c))
-    end
-    return len
-end
-
-# `du[:, i] = f(u[:, i], p_i, t[i] + cs dt[i])` for every active lane: one
-# `lane_rhs_kernel` launch for an ordinary `f`, or one `lane_blk_rhs_kernel`
-# launch per callable of a blockified `f` (`lane_blockified` — a chain of
-# blocks, or a single `FusedBlocks` wrapper that calls them `@noinline`) — the
-# chain runs sequentially, the lane's column of `st.scratch` handing the
-# temporaries block to block.
-function _launch_lane_rhs!(st, iip, du, u, cs, only_fresh; dt = st.dt, ndrange, wgs)
-    backend = st.backend
-    b = lane_blockified(st.f)
-    if b === nothing
-        lane_rhs_kernel(backend)(
-            st.f, iip, du, u, st.p, st.t, dt, cs, st.status, st.fresh, only_fresh;
-            ndrange, workgroupsize = wgs
-        )
-    else
-        funcs = b[1]
-        nblk = length(funcs)
-        for (k, blk) in enumerate(funcs)
-            lane_blk_rhs_kernel(backend)(
-                blk, st.scratch, du, u, st.p, st.t, dt, cs, st.status, st.fresh,
-                only_fresh, k == nblk; ndrange, workgroupsize = wgs
-            )
-        end
-    end
-    return nothing
-end
-
 function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
     prob = probs[1]
     set = _lane_settings(prob, alg, ensemblealg; kwargs...)
@@ -1252,9 +988,6 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
     analytic = set.analytic
     jacfn = analytic ? prob.f.jac : nothing
     tgradfn = analytic && SciMLBase.has_tgrad(prob.f) ? prob.f.tgrad : nothing
-    lane_blockified(prob.f.f) !== nothing && !DiffEqBase.isinplace(prob) && throw(
-        ArgumentError("a blockified right-hand side is in-place only")
-    )
     T = eltype(u0)
     t0, tf = prob.tspan
     Tt = promote_type(typeof(t0), typeof(tf))
@@ -1306,30 +1039,6 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
     lv(x, ::Type{X}) where {X} = fill!(similar(u0, X, B), x)
     saves = fill!(similar(u0, T, N, max(length(savet), 1), B), zero(T))
 
-    # The scratch of a blockified `f`/`tgrad`/`jac` (`lane_blockified`):
-    # `scratch_len` columns per lane, allocated once here and reused by every
-    # block launch of the solve. The finite-difference evaluations need one
-    # column per *thread* (`ncols * B`), since several perturbed evaluations of
-    # the same lane run concurrently. Both are `nothing` when nothing is
-    # blockified; a scratch larger than `BLOCK_SCRATCH_LIMIT` is refused.
-    temps = max(_lane_scratch_len(f), _lane_scratch_len(tgradfn),
-        _lane_jac_scratch_len(jacfn))
-    fdtemps = analytic ? 0 : _lane_scratch_len(f)
-    scratch_bytes = temps * B * sizeof(T)
-    fd_bytes = fdtemps * ncols * B * sizeof(T)
-    scratch_bytes + fd_bytes > BLOCK_SCRATCH_LIMIT && throw(
-        ArgumentError(
-            "the blockified functions need $(Base.format_bytes(scratch_bytes + fd_bytes)) \
-             of per-lane scratch ($temps temporaries × $B lanes" *
-            (iszero(fd_bytes) ? "" :
-             ", plus $fdtemps × $(ncols * B) finite-difference threads") *
-            "), over the $(Base.format_bytes(BLOCK_SCRATCH_LIMIT)) limit — \
-             reduce the batch size or `blockify_temps`."
-        )
-    )
-    scratch = iszero(temps) ? nothing : similar(u0, T, temps, B)
-    fdscratch = iszero(fdtemps) ? nothing : similar(u0, T, fdtemps, ncols * B)
-
     st = LaneStepper(
         copy(u0), copy(u0), zN(), zN(), zN(), zN(),
         fill!(similar(u0, T, N, B, 8), zero(T)), J, W, ipiv, mass_diag,
@@ -1348,7 +1057,7 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
         pattern === nothing ? nothing : lv(one(T), T), ensemblealg.pivot_threshold,
         pattern === nothing ? nothing : lv(false, Bool),
         pattern === nothing ? nothing : LaneDenseFallback(u0, T, N),
-        norm_weights, nkeep, scratch, fdscratch,
+        norm_weights, nkeep,
         backend
     )
 
@@ -1411,16 +1120,17 @@ function _lane_initial_dt!(st, opts, iip, isdae, t0)
     else
         wgs = workgroupsize(backend, B)
         zt = fill!(similar(st.t), zero(Tt))
-        _launch_lane_rhs!(
-            st, iip, st.fsal, st.uprev, zero(Tt), false;
-            ndrange = B, wgs, dt = zt
+        lane_rhs_kernel(backend)(
+            st.f, iip, st.fsal, st.uprev, st.p, st.t, zt, zero(Tt), st.status, st.fresh,
+            false; ndrange = B, workgroupsize = wgs
         )
         lane_initdt1_kernel(backend)(
             st.dt, st.u, st.uprev, st.fsal, st.mass_diag, st.abstol, st.reltol, st.dtmax,
             smalldt, st.norm_weights, st.nkeep; ndrange = B, workgroupsize = wgs
         )
-        _launch_lane_rhs!(
-            st, iip, st.du, st.u, one(Tt), false; ndrange = B, wgs
+        lane_rhs_kernel(backend)(
+            st.f, iip, st.du, st.u, st.p, st.t, st.dt, one(Tt), st.status, st.fresh, false;
+            ndrange = B, workgroupsize = wgs
         )
         lane_initdt2_kernel(backend)(
             st.dt, st.uprev, st.fsal, st.du, st.mass_diag, st.abstol, st.reltol, st.dtmax,
@@ -1439,138 +1149,34 @@ function _lane_initial_dt!(st, opts, iip, isdae, t0)
     return nothing
 end
 
-# Temporary debug aid: DIFFEQGPU_LANE_SYNC=1 synchronizes after every kernel
-# launch in `_lane_jacobian!`/`_lane_factorize!` so an async device fault is
-# attributed to the launch that raised it (the throwing stacktrace's line
-# number identifies the kernel). On fault, `tag` and the lane state are dumped
-# to /tmp/lane_kernel_fault.txt (device memory is still readable — the
-# exception flag does not corrupt the context).
-function _lane_debug_sync(backend, tag, st = nothing)
-    get(ENV, "DIFFEQGPU_LANE_SYNC", "") == "1" || return nothing
-    try
-        KernelAbstractions.synchronize(backend)
-    catch
-        println(stderr, "LANE KERNEL FAULT at $tag")
-        if st !== nothing
-            try
-                open("/tmp/lane_kernel_fault.txt", "w") do io
-                    println(io, "kernel = $tag")
-                    println(io, "t = ", Array(st.t))
-                    println(io, "dt = ", Array(st.dt))
-                    println(io, "status = ", Array(st.status))
-                    println(io, "fresh = ", Array(st.fresh))
-                    println(io, "uprev = ", Array(st.uprev))
-                    st.p !== nothing && (println(io, "p_type = ", typeof(st.p)))
-                end
-                println(stderr, "lane state dumped to /tmp/lane_kernel_fault.txt")
-            catch e2
-                println(stderr, "state dump failed: $e2")
-            end
-        end
-        rethrow()
-    end
-    return nothing
-end
-
 # f, ∂f/∂t and J at (uprev, t) for the lanes that moved (`fresh`); rejected lanes keep theirs.
-# A blockified `f`/`tgrad`/`jac` (`lane_blockified`) runs as one kernel launch per
-# reported callable — one per block function, or a single fused launch for
-# `FusedBlocks` — the launches ordered so the per-lane column of `st.scratch`
-# carries the temporaries block to block.
+# ∂f/∂t is the problem's `tgrad` when the analytic mode has one, a forward difference in `t`
+# otherwise; J is the problem's `jac` in the analytic mode, finite differences otherwise.
 function _lane_jacobian!(st, iip, wgs)
     backend = st.backend
     N, B = size(st.u)
     Tt = eltype(st.t)
     T = eltype(st.u)
-    bf = lane_blockified(st.f)
-    _launch_lane_rhs!(st, iip, st.fsal, st.uprev, zero(Tt), true; ndrange = B, wgs)
-    _lane_debug_sync(backend, "lane_rhs_kernel(fsal)", st)
+    lane_rhs_kernel(backend)(
+        st.f, iip, st.fsal, st.uprev, st.p, st.t, st.dt, zero(Tt), st.status, st.fresh, true;
+        ndrange = B, workgroupsize = wgs
+    )
     if st.tgradfn === nothing
-        if bf === nothing
-            lane_tgrad_kernel(backend)(
-                st.f, iip, st.dT, st.du, st.uprev, st.fsal, st.p, st.t, st.status,
-                st.fresh, sqrt(eps(T)); ndrange = B, workgroupsize = wgs
-            )
-        else
-            funcs = bf[1]
-            nblk = length(funcs)
-            for (k, blk) in enumerate(funcs)
-                lane_blk_tgrad_eval_kernel(backend)(
-                    blk, st.scratch, st.du, st.uprev, st.p, st.t, sqrt(eps(T)),
-                    st.status, st.fresh, k == nblk; ndrange = B, workgroupsize = wgs
-                )
-            end
-            lane_tgrad_combine_kernel(backend)(
-                st.dT, st.du, st.fsal, st.t, sqrt(eps(T)), st.status, st.fresh;
-                ndrange = B, workgroupsize = wgs
-            )
-        end
+        lane_tgrad_kernel(backend)(
+            st.f, iip, st.dT, st.du, st.uprev, st.fsal, st.p, st.t, st.status, st.fresh,
+            sqrt(eps(T)); ndrange = B, workgroupsize = wgs
+        )
     else
-        btg = lane_blockified(st.tgradfn)
-        if btg === nothing
-            lane_analytic_tgrad_kernel(backend)(
-                st.tgradfn, st.dT, st.uprev, st.p, st.t, st.status, st.fresh;
-                ndrange = B, workgroupsize = wgs
-            )
-        else
-            for blk in btg[1]
-                lane_blk_analytic_tgrad_kernel(backend)(
-                    blk, st.scratch, st.dT, st.uprev, st.p, st.t, st.status, st.fresh;
-                    ndrange = B, workgroupsize = wgs
-                )
-            end
-        end
-        _lane_debug_sync(backend, "lane_analytic_tgrad_kernel", st)
+        lane_analytic_tgrad_kernel(backend)(
+            st.tgradfn, st.dT, st.uprev, st.p, st.t, st.status, st.fresh;
+            ndrange = B, workgroupsize = wgs
+        )
     end
     if st.jacfn !== nothing
-        # Chunked sparse Jacobians launch one kernel per `nzval` range; dense
-        # `J` (`sparsity === nothing`) always takes the single-kernel path. A
-        # blockified Jacobian — whole or per chunk — launches one kernel per
-        # block and sanitizes after the last.
-        chunks = st.sparsity === nothing ? nothing : lane_jac_chunks(st.jacfn)
-        if chunks === nothing
-            bj = lane_blockified(st.jacfn)
-            if bj === nothing
-                lane_analytic_jac_kernel(backend)(
-                    st.jacfn, st.J, st.uprev, st.p, st.t, st.status, st.fresh, st.jacsan;
-                    ndrange = B, workgroupsize = wgs
-                )
-            else
-                for blk in bj[1]
-                    lane_blk_analytic_jac_kernel(backend)(
-                        blk, st.scratch, st.J, st.uprev, st.p, st.t, st.status, st.fresh;
-                        ndrange = B, workgroupsize = wgs
-                    )
-                end
-                lane_jac_sanitize_kernel(backend)(
-                    st.J, st.status, st.fresh, st.jacsan;
-                    ndrange = B, workgroupsize = wgs
-                )
-            end
-        else
-            for (jac_c, r) in chunks
-                bc = lane_blockified(jac_c)
-                if bc === nothing
-                    lane_analytic_jac_sparse_chunk_kernel(backend)(
-                        jac_c, st.J, st.uprev, st.p, st.t, st.status, st.fresh,
-                        st.jacsan, first(r), last(r);
-                        ndrange = B, workgroupsize = wgs
-                    )
-                else
-                    for blk in bc[1]
-                        lane_blk_jac_chunk_kernel(backend)(
-                            blk, st.scratch, st.J, st.uprev, st.p, st.t, st.status,
-                            st.fresh; ndrange = B, workgroupsize = wgs
-                        )
-                    end
-                    lane_jac_sanitize_range_kernel(backend)(
-                        st.J, st.status, st.fresh, st.jacsan, first(r), last(r);
-                        ndrange = B, workgroupsize = wgs
-                    )
-                end
-                _lane_debug_sync(backend, "lane_analytic_jac_sparse_chunk_kernel nzval[$r]", st)
-            end
-        end
+        lane_analytic_jac_kernel(backend)(
+            st.jacfn, st.J, st.uprev, st.p, st.t, st.status, st.fresh, st.jacsan;
+            ndrange = B, workgroupsize = wgs
+        )
         return nothing
     end
     rel = st.central ? cbrt(eps(T)) : sqrt(eps(T))
@@ -1578,69 +1184,22 @@ function _lane_jacobian!(st, iip, wgs)
         for jlo in 1:st.ncols:N
             ncols = min(st.ncols, N - jlo + 1)
             n = ncols * B
-            nw = workgroupsize(backend, n)
-            if bf === nothing
-                lane_fd_jacobian_kernel(backend)(
-                    st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p,
-                    st.t, jlo, ncols, rel, st.central, st.status, st.fresh;
-                    ndrange = n, workgroupsize = nw
-                )
-            else
-                funcs = bf[1]
-                nblk = length(funcs)
-                for ev in 1:(st.central ? 2 : 1)
-                    lane_fd_setup_kernel(backend)(
-                        st.up, st.uprev, jlo, ncols, rel, ev, st.status, st.fresh;
-                        ndrange = n, workgroupsize = nw
-                    )
-                    for (k, blk) in enumerate(funcs)
-                        lane_blk_fd_eval_kernel(backend)(
-                            blk, st.fdscratch, ev == 1 ? st.fp : st.fm, st.up,
-                            st.p, st.t, ncols, st.status, st.fresh, k == nblk;
-                            ndrange = n, workgroupsize = nw
-                        )
-                    end
-                end
-                lane_fd_combine_kernel(backend)(
-                    st.J, st.fp, st.fm, st.uprev, st.fsal, jlo, ncols, rel,
-                    st.central, st.status, st.fresh; ndrange = n, workgroupsize = nw
-                )
-            end
+            lane_fd_jacobian_kernel(backend)(
+                st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p, st.t, jlo,
+                ncols, rel, st.central, st.status, st.fresh;
+                ndrange = n, workgroupsize = workgroupsize(backend, n)
+            )
         end
     else
         ncolors = length(st.sparsity.color_ptr) - 1
         for clo in 1:st.ncols:ncolors
             nc = min(st.ncols, ncolors - clo + 1)
             n = nc * B
-            nw = workgroupsize(backend, n)
-            if bf === nothing
-                lane_fd_jacobian_sparse_kernel(backend)(
-                    st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p,
-                    st.t, clo, nc, rel, st.central, st.status, st.fresh, st.sparsity;
-                    ndrange = n, workgroupsize = nw
-                )
-            else
-                funcs = bf[1]
-                nblk = length(funcs)
-                for ev in 1:(st.central ? 2 : 1)
-                    lane_fd_setup_sparse_kernel(backend)(
-                        st.up, st.uprev, clo, nc, rel, ev, st.status, st.fresh,
-                        st.sparsity; ndrange = n, workgroupsize = nw
-                    )
-                    for (k, blk) in enumerate(funcs)
-                        lane_blk_fd_eval_kernel(backend)(
-                            blk, st.fdscratch, ev == 1 ? st.fp : st.fm, st.up,
-                            st.p, st.t, nc, st.status, st.fresh, k == nblk;
-                            ndrange = n, workgroupsize = nw
-                        )
-                    end
-                end
-                lane_fd_combine_sparse_kernel(backend)(
-                    st.J, st.fp, st.fm, st.uprev, st.fsal, clo, nc, rel,
-                    st.central, st.status, st.fresh, st.sparsity;
-                    ndrange = n, workgroupsize = nw
-                )
-            end
+            lane_fd_jacobian_sparse_kernel(backend)(
+                st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p, st.t, clo,
+                nc, rel, st.central, st.status, st.fresh, st.sparsity;
+                ndrange = n, workgroupsize = workgroupsize(backend, n)
+            )
         end
     end
     return nothing
@@ -1663,7 +1222,6 @@ function _lane_factorize!(st, wgs)
             st.dt, st.tab.gamma, eltype(st.J)(st.pivot_threshold), st.lu, B;
             ndrange = (S, Bp), workgroupsize = (S, L)
         )
-        _lane_debug_sync(backend, "lane_sparse_factor_coop_kernel", st)
         # Lanes whose static-pivot factorization tripped the pivot check, now or earlier.
         _lane_dense_factorize!(st)
     end
@@ -1691,8 +1249,9 @@ function lane_step!(st, iip, wgs)
     backend = st.backend
     N, B = size(st.u)
     tab = st.tab
-    rhs!(du, u, cs, only_fresh) = _launch_lane_rhs!(
-        st, iip, du, u, cs, only_fresh; ndrange = B, wgs
+    rhs!(du, u, cs, only_fresh) = lane_rhs_kernel(backend)(
+        st.f, iip, du, u, st.p, st.t, st.dt, cs, st.status, st.fresh, only_fresh;
+        ndrange = B, workgroupsize = wgs
     )
     nb = (N, B)
     nbwgs = (min(N, 32), max(1, min(B, 256 ÷ min(N, 32))))

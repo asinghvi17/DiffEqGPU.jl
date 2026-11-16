@@ -228,6 +228,26 @@ function workgroupsize(backend, n)
     return min(maxthreads(backend), n)
 end
 
+"""
+    warpsize(backend)
+
+The number of threads `backend` executes in lockstep: 32 (a warp) on CUDA. The kernels
+that evaluate a problem's own functions launch workgroups of this size
+(`fn_workgroupsize`). Defaults to `maxthreads(backend)`, which keeps those kernels at the
+workgroup size of all the others.
+"""
+warpsize(backend) = maxthreads(backend)
+
+# The workgroup size of the kernels that evaluate the problem's functions (the
+# per-trajectory `f`, `tgrad` and `jac`, and the finite-difference Jacobian built from
+# `f`). A large generated function is register-bound: each thread keeps hundreds of
+# temporaries live, so a multiprocessor's register file holds only a few hundred
+# threads. A 256-thread workgroup is placed all or nothing, which leaves registers
+# idle and makes the last wave of workgroups unbalanced. One-warp workgroups let
+# the scheduler fill the register file a warp at a time. The other kernels, which
+# are light, keep `workgroupsize`.
+fn_workgroupsize(backend, n) = min(warpsize(backend), n)
+
 # `Wfact_t` for the batched problem is assembled in two passes: one kernel writes each
 # trajectory's Jacobian into its slice `W[:, :, i]`, and a second subtracts the mass matrix,
 # giving OrdinaryDiffEq's `W = J - M / γ`. Keeping the passes apart lets the Jacobian come

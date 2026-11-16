@@ -379,6 +379,16 @@ end
     @test_throws ArgumentError DiffEqGPU.check_per_trajectory_dt(oop, analytic_alg, lanes(); kwargs...)
 end
 
+@testset "Kernels that evaluate the problem's functions launch one-warp workgroups" begin
+    w = DiffEqGPU.warpsize(backend)
+    @test DiffEqGPU.fn_workgroupsize(backend, 7) == min(7, w)
+    @test DiffEqGPU.fn_workgroupsize(backend, 4096) == w
+    @test w <= DiffEqGPU.maxthreads(backend)
+    GROUP == "CUDA" && @test w == 32
+    cpu = DiffEqGPU.KernelAbstractions.CPU()
+    @test DiffEqGPU.warpsize(cpu) == DiffEqGPU.maxthreads(cpu)
+end
+
 @testset "Sparse jac_prototype: the pieces" begin
     PJ = DiffEqGPU._lane_sparsity_pattern(chain_pattern, 2chain_n)
     sp = DiffEqGPU._lane_sparsity(PJ)

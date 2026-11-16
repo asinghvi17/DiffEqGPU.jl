@@ -1095,7 +1095,7 @@ function lane_solve(probs, alg, ensemblealg, u0, p; kwargs...)
     if pattern !== nothing
         # The pivot order comes from the first iteration matrices of all lanes; the first
         # step attempt then uses the Jacobians computed for it.
-        _lane_jacobian!(st, iip, wgs)
+        _lane_jacobian!(st, iip)
         st = _lane_sparse_setup(st, pattern, _mass_matrix_diagonal(prob.f.mass_matrix, N))
         fill!(st.fresh, false)
     end
@@ -1135,10 +1135,11 @@ function _lane_initial_dt!(st, opts, iip, isdae, t0)
         fill!(st.dt, smalldt)
     else
         wgs = workgroupsize(backend, B)
+        fwgs = fn_workgroupsize(backend, B)
         zt = fill!(similar(st.t), zero(Tt))
         lane_rhs_kernel(backend)(
             st.f, iip, st.fsal, st.uprev, st.p, st.t, zt, zero(Tt), st.status, st.fresh,
-            false; ndrange = B, workgroupsize = wgs
+            false; ndrange = B, workgroupsize = fwgs
         )
         lane_initdt1_kernel(backend)(
             st.dt, st.u, st.uprev, st.fsal, st.mass_diag, st.abstol, st.reltol, st.dtmax,
@@ -1146,7 +1147,7 @@ function _lane_initial_dt!(st, opts, iip, isdae, t0)
         )
         lane_rhs_kernel(backend)(
             st.f, iip, st.du, st.u, st.p, st.t, st.dt, one(Tt), st.status, st.fresh, false;
-            ndrange = B, workgroupsize = wgs
+            ndrange = B, workgroupsize = fwgs
         )
         lane_initdt2_kernel(backend)(
             st.dt, st.uprev, st.fsal, st.du, st.mass_diag, st.abstol, st.reltol, st.dtmax,
@@ -1168,9 +1169,11 @@ end
 # f, ∂f/∂t and J at (uprev, t) for the lanes that moved (`fresh`); rejected lanes keep theirs.
 # ∂f/∂t is the problem's `tgrad` when the analytic mode has one, a forward difference in `t`
 # otherwise; J is the problem's `jac` in the analytic mode, finite differences otherwise.
-function _lane_jacobian!(st, iip, wgs)
+# Every launch here evaluates the problem's functions: `fn_workgroupsize` workgroups.
+function _lane_jacobian!(st, iip)
     backend = st.backend
     N, B = size(st.u)
+    wgs = fn_workgroupsize(backend, B)
     Tt = eltype(st.t)
     T = eltype(st.u)
     lane_rhs_kernel(backend)(
@@ -1203,7 +1206,7 @@ function _lane_jacobian!(st, iip, wgs)
             lane_fd_jacobian_kernel(backend)(
                 st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p, st.t, jlo,
                 ncols, rel, st.central, st.status, st.fresh;
-                ndrange = n, workgroupsize = workgroupsize(backend, n)
+                ndrange = n, workgroupsize = fn_workgroupsize(backend, n)
             )
         end
     else
@@ -1214,7 +1217,7 @@ function _lane_jacobian!(st, iip, wgs)
             lane_fd_jacobian_sparse_kernel(backend)(
                 st.f, iip, st.J, st.up, st.fp, st.fm, st.uprev, st.fsal, st.p, st.t, clo,
                 nc, rel, st.central, st.status, st.fresh, st.sparsity;
-                ndrange = n, workgroupsize = workgroupsize(backend, n)
+                ndrange = n, workgroupsize = fn_workgroupsize(backend, n)
             )
         end
     end
@@ -1265,14 +1268,15 @@ function lane_step!(st, iip, wgs)
     backend = st.backend
     N, B = size(st.u)
     tab = st.tab
+    fwgs = fn_workgroupsize(backend, B)
     rhs!(du, u, cs, only_fresh) = lane_rhs_kernel(backend)(
         st.f, iip, du, u, st.p, st.t, st.dt, cs, st.status, st.fresh, only_fresh;
-        ndrange = B, workgroupsize = wgs
+        ndrange = B, workgroupsize = fwgs
     )
     nb = (N, B)
     nbwgs = (min(N, 32), max(1, min(B, 256 ÷ min(N, 32))))
 
-    _lane_jacobian!(st, iip, wgs)
+    _lane_jacobian!(st, iip)
     _lane_factorize!(st, wgs)
 
     lane_stage1_kernel(backend)(

@@ -6,6 +6,7 @@ function DiffEqGPU.EnsembleGPUArray(cpu_offload::Float64; kwargs...)
     return DiffEqGPU.EnsembleGPUArray(CUDABackend(), cpu_offload; kwargs...)
 end
 DiffEqGPU.maxthreads(::CUDABackend) = 256
+DiffEqGPU.warpsize(::CUDABackend) = 32
 DiffEqGPU.maybe_prefer_blocks(::CUDABackend) = CUDABackend(; prefer_blocks = true)
 
 function DiffEqGPU.lufact!(::CUDABackend, W)
